@@ -12,6 +12,10 @@ class FrostedPage extends StatelessWidget {
   final String title;
   final String? subtitle;
   final bool showBack;
+
+  /// Optional widget rendered in place of the back button, on the left of the
+  /// title. Only shown when [showBack] is false.
+  final Widget? leading;
   final List<Widget> actions;
   final Widget child;
   final bool scrollable;
@@ -21,6 +25,7 @@ class FrostedPage extends StatelessWidget {
     required this.title,
     this.subtitle,
     this.showBack = true,
+    this.leading,
     this.actions = const [],
     required this.child,
     this.scrollable = true,
@@ -85,6 +90,7 @@ class FrostedPage extends StatelessWidget {
                 title: title,
                 subtitle: subtitle,
                 showBack: showBack,
+                leading: leading,
                 actions: actions,
                 height: barHeight,
                 topPadding: top,
@@ -101,6 +107,7 @@ class _FrostedBar extends StatelessWidget {
   final String title;
   final String? subtitle;
   final bool showBack;
+  final Widget? leading;
   final List<Widget> actions;
   final double height;
   final double topPadding;
@@ -109,6 +116,7 @@ class _FrostedBar extends StatelessWidget {
     required this.title,
     required this.subtitle,
     required this.showBack,
+    required this.leading,
     required this.actions,
     required this.height,
     required this.topPadding,
@@ -117,6 +125,8 @@ class _FrostedBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
+    final leadingWidget = leading;
+    final showLeading = !showBack && leadingWidget != null;
     return ClipRect(
       child: BackdropFilter(
         filter: ImageFilter.blur(sigmaX: 26, sigmaY: 26),
@@ -180,6 +190,43 @@ class _FrostedBar extends StatelessWidget {
                     ],
                   ),
                 )
+              else if (showLeading)
+                Padding(
+                  padding: const EdgeInsets.only(left: 12, right: 4),
+                  child: Row(
+                    children: [
+                      leadingWidget,
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: p.text,
+                                fontSize: 26,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: -0.7,
+                              ),
+                            ),
+                            if (subtitle != null)
+                              Text(
+                                subtitle!,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(color: p.muted, fontSize: 11),
+                              ),
+                          ],
+                        ),
+                      ),
+                      ...actions,
+                    ],
+                  ),
+                )
               else
                 Align(
                   alignment: Alignment.centerLeft,
@@ -207,7 +254,7 @@ class _FrostedBar extends StatelessWidget {
                     ),
                   ),
                 ),
-              if (actions.isNotEmpty)
+              if (actions.isNotEmpty && !showLeading)
                 Align(
                   alignment: Alignment.centerRight,
                   child: Row(mainAxisSize: MainAxisSize.min, children: actions),
@@ -673,7 +720,12 @@ class CopyRow extends StatelessWidget {
           child: CupertinoButton(
             padding: EdgeInsets.zero,
             onPressed: () async {
-              await Clipboard.setData(ClipboardData(text: value));
+              try {
+                await Clipboard.setData(ClipboardData(text: value));
+              } catch (_) {
+                // Clipboard access can be unavailable (for example when the
+                // platform channel is missing); never let that crash the row.
+              }
               HapticFeedback.selectionClick();
             },
             child: Icon(CupertinoIcons.doc_on_doc, size: 17, color: p.muted),

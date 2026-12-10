@@ -242,11 +242,13 @@ class TracerouteEngine {
           onSpawn: (process) {},
         );
         if (run.exitCode == 0 && !run.timedOut) return executable;
-        return null;
+        // Non-zero exit or timeout: try the next executable instead of
+        // giving up on ICMP entirely.
+        continue;
       } on ProcessException {
         continue;
       } catch (_) {
-        return null;
+        continue;
       }
     }
     return null;

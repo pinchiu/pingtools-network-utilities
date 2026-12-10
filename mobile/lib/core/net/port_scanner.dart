@@ -1,17 +1,19 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:pingtools/core/models.dart';
+import 'package:pingtools/core/net/concurrent_pool.dart';
 import 'package:pingtools/core/util/format.dart';
 
-/// Batched TCP connect port scanner with light banner grabbing.
+/// Streaming TCP connect port scanner with light banner grabbing.
 ///
 /// OPEN on a completed connect, CLOSED for a refused connection (RST), and
-/// FILTERED for timeouts or any other error. Cancelling the subscription closes
-/// every socket still tracked by the scan.
+/// FILTERED for timeouts or any other error. Ports are pulled from a
+/// [ConcurrentPool], so each result is emitted as soon as it lands instead of
+/// waiting for a fixed batch to finish. Cancelling the subscription closes
+/// every socket still tracked by the scan and stops pulling new ports.
 class PortScanner {
   static const int _maxConcurrency = 128;
   static const int _bannerReadCapMs = 600;
@@ -21,21 +23,57 @@ class PortScanner {
   static const Set<int> _tlsPorts = <int>{443, 8443};
   static const Set<int> _httpPorts = <int>{80, 8080};
 
-  static Stream<PortScanEvent> scan(PortScanConfig config) async* {
+  static Stream<PortScanEvent> scan(PortScanConfig config) {
     final activeSockets = <Socket>{};
+    var canceled = false;
+    late final StreamController<PortScanEvent> controller;
+    controller = StreamController<PortScanEvent>(
+      onListen: () {
+        unawaited(
+          _runScan(
+            config,
+            controller,
+            activeSockets,
+            () => canceled,
+          ).whenComplete(() {
+            if (!controller.isClosed) {
+              unawaited(controller.close());
+            }
+          }),
+        );
+      },
+      onCancel: () {
+        canceled = true;
+        _destroySockets(activeSockets);
+      },
+    );
+    return controller.stream;
+  }
+
+  static Future<void> _runScan(
+    PortScanConfig config,
+    StreamController<PortScanEvent> controller,
+    Set<Socket> activeSockets,
+    bool Function() isCanceled,
+  ) async {
+    void emit(PortScanEvent event) {
+      if (isCanceled() || controller.isClosed) return;
+      controller.add(event);
+    }
 
     try {
       final host = normalizeHost(config.host);
       if (host.isEmpty) {
-        yield const PortScanFailed('Enter a host to scan.');
+        emit(const PortScanFailed('Enter a host to scan.'));
         return;
       }
 
       final address = await _resolve(host);
       if (address == null) {
-        yield PortScanFailed('Could not resolve "$host".');
+        emit(PortScanFailed('Could not resolve "$host".'));
         return;
       }
+      if (isCanceled()) return;
       final ip = address.address;
 
       final ports =
@@ -45,7 +83,7 @@ class PortScanner {
               .toList()
             ..sort();
       if (ports.isEmpty) {
-        yield const PortScanFailed('No ports to scan.');
+        emit(const PortScanFailed('No ports to scan.'));
         return;
       }
 
@@ -53,62 +91,66 @@ class PortScanner {
       final timeoutMs = _clampInt(config.timeoutMs, 100, 60000);
       final stopwatch = Stopwatch()..start();
 
-      yield PortScanStarted(host: host, resolvedIp: ip, total: ports.length);
+      emit(PortScanStarted(host: host, resolvedIp: ip, total: ports.length));
 
       final results = <int, PortResult>{};
       final open = <PortResult>[];
       var scanned = 0;
 
-      for (var offset = 0; offset < ports.length; offset += concurrency) {
-        final end = math.min(offset + concurrency, ports.length);
-        final batch = ports.sublist(offset, end);
-        final batchResults = await Future.wait(
-          batch.map(
-            (port) => _scanPort(
-              ip: ip,
-              host: host,
-              port: port,
-              timeoutMs: timeoutMs,
-              grabBanners: config.grabBanners,
-              activeSockets: activeSockets,
-            ),
-          ),
-        );
-
-        for (final result in batchResults) {
-          results[result.port] = result;
+      await ConcurrentPool.run<int, PortResult>(
+        items: ports,
+        concurrency: concurrency,
+        isCanceled: isCanceled,
+        worker: (port) => _scanPort(
+          ip: ip,
+          host: host,
+          port: port,
+          timeoutMs: timeoutMs,
+          grabBanners: config.grabBanners,
+          activeSockets: activeSockets,
+        ),
+        onResult: (port, result, completed) {
+          scanned = completed;
+          results[port] = result;
           if (result.state == PortState.open) open.add(result);
-        }
-        scanned += batch.length;
-        open.sort((a, b) => a.port.compareTo(b.port));
-
-        yield PortScanProgressEvent(
-          PortScanProgress(
-            scanned: scanned,
-            total: ports.length,
-            open: List<PortResult>.unmodifiable(open),
-          ),
-        );
-      }
+          open.sort((a, b) => a.port.compareTo(b.port));
+          emit(
+            PortScanProgressEvent(
+              PortScanProgress(
+                scanned: scanned,
+                total: ports.length,
+                open: List<PortResult>.unmodifiable(open),
+              ),
+            ),
+          );
+        },
+      );
+      if (isCanceled()) return;
 
       final sorted = results.values.toList()
         ..sort((a, b) => a.port.compareTo(b.port));
-      yield PortScanFinished(
-        List<PortResult>.unmodifiable(sorted),
-        stopwatch.elapsedMilliseconds,
+      emit(
+        PortScanFinished(
+          List<PortResult>.unmodifiable(sorted),
+          stopwatch.elapsedMilliseconds,
+        ),
       );
     } catch (error) {
-      yield PortScanFailed(_friendlyError(error));
+      emit(PortScanFailed(_friendlyError(error)));
     } finally {
-      for (final socket in activeSockets) {
-        try {
-          socket.destroy();
-        } catch (_) {
-          // Already closed.
-        }
-      }
-      activeSockets.clear();
+      _destroySockets(activeSockets);
     }
+  }
+
+  static void _destroySockets(Set<Socket> sockets) {
+    for (final socket in sockets.toList()) {
+      try {
+        socket.destroy();
+      } catch (_) {
+        // Already closed.
+      }
+    }
+    sockets.clear();
   }
 
   /// Collapses arbitrary banner bytes into a single printable line.
@@ -177,7 +219,7 @@ class PortScanner {
     } on SocketException catch (error) {
       return PortResult(
         port: port,
-        state: _isConnectionRefused(error)
+        state: isConnectionRefused(error)
             ? PortState.closed
             : PortState.filtered,
         service: service,
@@ -270,7 +312,12 @@ class PortScanner {
     return sanitizeBanner(latin1.decode(buffer, allowInvalid: true));
   }
 
-  static bool _isConnectionRefused(SocketException error) {
+  /// True when [error] is a TCP RST (refused connection).
+  ///
+  /// Covers Linux (`111`), macOS (`61`) and Windows (`10061`) errno values
+  /// plus localized message text.
+  @visibleForTesting
+  static bool isConnectionRefused(SocketException error) {
     final osError = error.osError;
     if (osError != null) {
       if (osError.errorCode == 111 ||

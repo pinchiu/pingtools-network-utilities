@@ -13,22 +13,29 @@ import '../tool_registry.dart';
 import '../widgets.dart';
 
 class PingScreen extends StatefulWidget {
-  const PingScreen({super.key});
+  /// Optional host that prefills the host field when the screen opens.
+  final String? initialHost;
+
+  const PingScreen({super.key, this.initialHost});
 
   @override
   State<PingScreen> createState() => _PingScreenState();
 }
 
 class _PingScreenState extends State<PingScreen> {
-  final TextEditingController _host = TextEditingController(
-    text: AppSettings.instance.inputOrDefault('ping', '1.1.1.1'),
-  );
+  late final TextEditingController _host;
   final PingViewModel _vm = PingViewModel();
   List<String> _recent = const [];
 
   @override
   void initState() {
     super.initState();
+    final initialHost = widget.initialHost?.trim() ?? '';
+    _host = TextEditingController(
+      text: initialHost.isNotEmpty
+          ? initialHost
+          : AppSettings.instance.inputOrDefault('ping', '1.1.1.1'),
+    );
     _recent = AppSettings.instance.recent('ping');
   }
 

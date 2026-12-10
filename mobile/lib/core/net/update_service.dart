@@ -19,10 +19,16 @@ class UpdateService {
     ..connectionTimeout = const Duration(seconds: 12)
     ..idleTimeout = const Duration(seconds: 15);
 
-  static Future<UpdateInfo> check() async {
-    final current = await NativeBridge.appVersion();
+  static Future<UpdateInfo> check({
+    String? apiUrl,
+    String? currentVersionOverride,
+  }) async {
+    final override = currentVersionOverride?.trim() ?? '';
+    final current = override.isNotEmpty
+        ? override
+        : await NativeBridge.appVersion();
     try {
-      final request = await _client.getUrl(Uri.parse(_apiBase));
+      final request = await _client.getUrl(Uri.parse(apiUrl ?? _apiBase));
       request.headers.set(HttpHeaders.userAgentHeader, _userAgent);
       request.headers.set(
         HttpHeaders.acceptHeader,
@@ -121,13 +127,19 @@ class UpdateService {
   static Future<File> download(
     UpdateInfo info, {
     required void Function(double progress) onProgress,
+    Directory? downloadDirOverride,
   }) async {
     final url = info.apkUrl;
     if (url == null || url.isEmpty) {
       throw const UpdateException('No APK asset found in the latest release');
     }
-    final support = await getApplicationSupportDirectory();
-    final directory = Directory('${support.path}/updates');
+    Directory directory;
+    if (downloadDirOverride != null) {
+      directory = downloadDirOverride;
+    } else {
+      final support = await getApplicationSupportDirectory();
+      directory = Directory('${support.path}/updates');
+    }
     if (!await directory.exists()) {
       await directory.create(recursive: true);
     }
@@ -136,6 +148,7 @@ class UpdateService {
       '_',
     );
     final file = File('${directory.path}/PingTools-$safeVersion.apk');
+    await _cleanupStaleApks(directory, keep: file);
     if (await file.exists()) {
       await file.delete();
     }
@@ -168,13 +181,37 @@ class UpdateService {
 
     final expected = await _fetchChecksum(info.sha256Url);
     if (expected != null) {
-      final actual = sha256.convert(await file.readAsBytes()).toString();
+      // Hash the file as a stream so a large APK never has to be loaded into
+      // memory all at once.
+      final digest = await sha256.bind(file.openRead()).first;
+      final actual = digest.toString();
       if (!actual.toLowerCase().startsWith(expected.toLowerCase())) {
         await file.delete();
         throw const UpdateException('APK checksum verification failed');
       }
     }
     return file;
+  }
+
+  /// Removes APK artifacts left behind by earlier downloads (best effort).
+  static Future<void> _cleanupStaleApks(
+    Directory directory, {
+    File? keep,
+  }) async {
+    try {
+      await for (final entity in directory.list(followLinks: false)) {
+        if (entity is! File) continue;
+        if (!entity.path.toLowerCase().endsWith('.apk')) continue;
+        if (keep != null && entity.path == keep.path) continue;
+        try {
+          await entity.delete();
+        } catch (_) {
+          // A locked file must not block the update.
+        }
+      }
+    } catch (_) {
+      // Cleanup is best effort.
+    }
   }
 
   static Future<String?> _fetchChecksum(String? url) async {

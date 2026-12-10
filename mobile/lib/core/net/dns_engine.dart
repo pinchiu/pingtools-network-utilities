@@ -43,7 +43,9 @@ class DnsEngine {
     String name,
     DnsType type, {
     String? resolver,
+    int port = _dnsPort,
   }) async {
+    final effectivePort = port < 1 || port > 65535 ? _dnsPort : port;
     final stopwatch = Stopwatch()..start();
     final input = name.trim();
     var resolverLabel = _resolverLabel(resolver);
@@ -88,7 +90,7 @@ class DnsEngine {
 
       Uint8List? response;
       for (var attempt = 0; attempt < 2 && response == null; attempt++) {
-        response = await _exchange(server.address, query, id);
+        response = await _exchange(server.address, query, id, effectivePort);
       }
 
       if (response == null) {
@@ -148,7 +150,11 @@ class DnsEngine {
     }
   }
 
-  static Future<DnsResult> reverse(String ip, {String? resolver}) async {
+  static Future<DnsResult> reverse(
+    String ip, {
+    String? resolver,
+    int port = _dnsPort,
+  }) async {
     final input = ip.trim();
     var value = input;
     if (value.startsWith('[') && value.endsWith(']')) {
@@ -167,7 +173,7 @@ class DnsEngine {
         error: 'Enter a valid IP address',
       );
     }
-    return lookup(value, DnsType.ptr, resolver: resolver);
+    return lookup(value, DnsType.ptr, resolver: resolver, port: port);
   }
 
   static String _resolverLabel(String? resolver) {
@@ -254,8 +260,9 @@ class DnsEngine {
   static Future<Uint8List?> _exchange(
     InternetAddress server,
     Uint8List query,
-    int id,
-  ) async {
+    int id, [
+    int port = _dnsPort,
+  ]) async {
     RawDatagramSocket? socket;
     StreamSubscription<RawSocketEvent>? subscription;
     Timer? timer;
@@ -273,7 +280,12 @@ class DnsEngine {
           }
           Datagram? datagram;
           while ((datagram = socket!.receive()) != null) {
-            final data = datagram!.data;
+            // Reject off-path spoofed replies: the datagram must come from
+            // the resolver we sent the query to.
+            if (datagram!.address.address != server.address) {
+              continue;
+            }
+            final data = datagram.data;
             if (data.length < 12) {
               continue;
             }
@@ -291,7 +303,7 @@ class DnsEngine {
         },
       );
 
-      socket.send(query, server, _dnsPort);
+      socket.send(query, server, port);
       timer = Timer(_timeout, () {
         if (!completer.isCompleted) {
           completer.complete(null);

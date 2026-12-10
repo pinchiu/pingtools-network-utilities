@@ -12,16 +12,17 @@ import '../tool_registry.dart';
 import '../widgets.dart';
 
 class PortScannerScreen extends StatefulWidget {
-  const PortScannerScreen({super.key});
+  /// Optional host that prefills the host field when the screen opens.
+  final String? initialHost;
+
+  const PortScannerScreen({super.key, this.initialHost});
 
   @override
   State<PortScannerScreen> createState() => _PortScannerScreenState();
 }
 
 class _PortScannerScreenState extends State<PortScannerScreen> {
-  final TextEditingController _host = TextEditingController(
-    text: AppSettings.instance.inputOrDefault('ports_host', '1.1.1.1'),
-  );
+  late final TextEditingController _host;
   final TextEditingController _spec = TextEditingController(
     text: AppSettings.instance.inputOrDefault(
       'ports_spec',
@@ -34,6 +35,12 @@ class _PortScannerScreenState extends State<PortScannerScreen> {
   @override
   void initState() {
     super.initState();
+    final initialHost = widget.initialHost?.trim() ?? '';
+    _host = TextEditingController(
+      text: initialHost.isNotEmpty
+          ? initialHost
+          : AppSettings.instance.inputOrDefault('ports_host', '1.1.1.1'),
+    );
     _recent = AppSettings.instance.recent('ports');
   }
 

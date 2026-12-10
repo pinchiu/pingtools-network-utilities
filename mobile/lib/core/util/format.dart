@@ -26,6 +26,29 @@ String formatBytes(int bytes) {
   return '${value.toStringAsFixed(1)} ${units[index]}';
 }
 
+/// Formats a byte-per-second rate using binary units.
+///
+/// Sub-kilobyte rates are whole bytes (`0 B/s`, `512 B/s`), rates below
+/// 10 KB/s keep one decimal (`9.8 KB/s`), larger kilobyte rates are whole
+/// numbers (`75 KB/s`), megabytes keep one decimal (`1.4 MB/s`) and gigabytes
+/// keep two (`1.25 GB/s`).
+String formatSpeed(double bytesPerSec) {
+  if (bytesPerSec.isNaN || bytesPerSec.isInfinite || bytesPerSec < 0) {
+    return '0 B/s';
+  }
+  if (bytesPerSec < 1024) return '${bytesPerSec.round()} B/s';
+  if (bytesPerSec < 1024 * 1024) {
+    final kb = bytesPerSec / 1024;
+    return kb < 10
+        ? '${kb.toStringAsFixed(1)} KB/s'
+        : '${kb.toStringAsFixed(0)} KB/s';
+  }
+  if (bytesPerSec < 1024 * 1024 * 1024) {
+    return '${(bytesPerSec / (1024 * 1024)).toStringAsFixed(1)} MB/s';
+  }
+  return '${(bytesPerSec / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB/s';
+}
+
 String formatDuration(int ms) {
   if (ms < 1000) return '${ms}ms';
   if (ms < 60000) return '${(ms / 1000).toStringAsFixed(1)}s';
@@ -224,45 +247,135 @@ String? normalizeMac(String input) {
   return buffer.toString();
 }
 
+/// Parses a subnet target into its inclusive IPv4 host range.
+///
+/// Accepted forms:
+/// * CIDR `a.b.c.d/8`..`/32`. Prefixes `/8`..`/30` expand to usable hosts,
+///   while `/31` and `/32` keep every address (`/32` is one host).
+/// * Full range `a-b`, including `a == b`.
+/// * Shorthand range `192.168.1.1-50` (last octet only).
+/// * Bare IPv4 `192.168.1.1` (a single host).
+///
+/// Returns null for malformed addresses, prefixes outside `/8`..`/32`, or a
+/// range larger than 4096 hosts.
+SubnetRange? parseSubnetRange(String input) =>
+    _parseSubnetRange(input, enforceHostLimit: true);
+
+SubnetRange? _parseSubnetRange(String input, {required bool enforceHostLimit}) {
+  final value = input.trim();
+  if (value.isEmpty) return null;
+
+  final slash = value.indexOf('/');
+  if (slash >= 0) {
+    if (value.indexOf('/', slash + 1) >= 0) return null;
+    final address = value.substring(0, slash).trim();
+    final prefix = int.tryParse(value.substring(slash + 1).trim());
+    if (!isValidIpv4(address) || prefix == null) return null;
+    if (prefix < 8 || prefix > 32) return null;
+
+    final ip = ipv4ToInt(address)!;
+    final mask = prefixMask(prefix);
+    final network = ip & mask;
+    final broadcast = network | ((~mask) & 0xFFFFFFFF);
+    final everyAddressUsable = prefix >= 31;
+    final start = everyAddressUsable ? network : network + 1;
+    final end = everyAddressUsable ? broadcast : broadcast - 1;
+    if (end < start) return null;
+    if (enforceHostLimit && end - start + 1 > 4096) return null;
+
+    return SubnetRange(
+      startIp: start,
+      endIp: end,
+      network: network,
+      broadcast: broadcast,
+      prefixLength: prefix,
+    );
+  }
+
+  final dash = value.indexOf('-');
+  if (dash < 0) {
+    if (!isValidIpv4(value)) return null;
+    final ip = ipv4ToInt(value)!;
+    return SubnetRange(
+      startIp: ip,
+      endIp: ip,
+      network: ip,
+      broadcast: ip,
+      prefixLength: 32,
+    );
+  }
+
+  final startText = value.substring(0, dash).trim();
+  final endText = value.substring(dash + 1).trim();
+  if (!isValidIpv4(startText)) return null;
+  final start = ipv4ToInt(startText)!;
+
+  final int end;
+  if (endText.contains('.')) {
+    if (!isValidIpv4(endText)) return null;
+    end = ipv4ToInt(endText)!;
+  } else {
+    if (!RegExp(r'^\d{1,3}$').hasMatch(endText)) return null;
+    final octet = int.parse(endText);
+    if (octet > 255) return null;
+    end = (start & 0xFFFFFF00) | octet;
+  }
+  if (end < start) return null;
+  final count = end - start + 1;
+  if (enforceHostLimit && count > 4096) return null;
+
+  final prefix = _enclosingPrefix(start, end);
+  final mask = prefixMask(prefix);
+  final network = start & mask;
+  final broadcast = network | ((~mask) & 0xFFFFFFFF);
+  return SubnetRange(
+    startIp: start,
+    endIp: end,
+    network: network,
+    broadcast: broadcast,
+    prefixLength: prefix,
+    isRange: true,
+  );
+}
+
+/// Smallest CIDR prefix that covers both [start] and [end] (inclusive).
+int _enclosingPrefix(int start, int end) {
+  var differing = start ^ end;
+  var prefix = 32;
+  while (differing != 0) {
+    differing >>= 1;
+    prefix--;
+  }
+  return prefix;
+}
+
 SubnetInfo? parseSubnetInput(String input) {
   final value = input.trim();
   if (value.isEmpty) return null;
-  if (value.contains('/')) {
-    final address = value.substring(0, value.indexOf('/'));
-    final prefix = int.tryParse(value.substring(value.indexOf('/') + 1));
-    if (!isValidIpv4(address) || prefix == null || prefix < 8 || prefix > 30) {
-      return null;
-    }
+
+  final slash = value.indexOf('/');
+  if (slash >= 0) {
+    final address = value.substring(0, slash).trim();
+    final prefix = int.tryParse(value.substring(slash + 1).trim());
+    if (!isValidIpv4(address) || prefix == null) return null;
+    // Preserve the legacy contract: /31 is rejected by this entry point while
+    // /32 is a valid single-host target.
+    if (prefix == 31 || prefix < 8 || prefix > 32) return null;
     return SubnetInfo(
       cidr: '$address/$prefix',
       localIp: address,
       prefixLength: prefix,
-      totalHosts: (1 << (32 - prefix)) - 2,
+      totalHosts: prefix == 32 ? 1 : (1 << (32 - prefix)) - 2,
     );
   }
-  final separator = value.indexOf('-');
-  if (separator < 0) return null;
-  final start = value.substring(0, separator).trim();
-  final end = value.substring(separator + 1).trim();
-  if (!isValidIpv4(start) || !isValidIpv4(end)) return null;
-  final startValue = ipv4ToInt(start);
-  final endValue = ipv4ToInt(end);
-  if (startValue == null || endValue == null || endValue <= startValue) {
-    return null;
-  }
-  final count = endValue - startValue + 1;
-  if (count > 4096) return null;
-  var prefix = 32;
-  var mask = 0xFFFFFFFF;
-  while (prefix > 8 && (startValue & mask) != startValue) {
-    prefix--;
-    mask = (mask << 1) & 0xFFFFFFFF;
-  }
+
+  final range = _parseSubnetRange(value, enforceHostLimit: true);
+  if (range == null) return null;
   return SubnetInfo(
     cidr: value,
-    localIp: start,
-    prefixLength: prefix,
-    totalHosts: count,
+    localIp: intToIpv4(range.startIp),
+    prefixLength: range.prefixLength,
+    totalHosts: range.count,
   );
 }
 
@@ -276,20 +389,8 @@ SubnetInfo? parseSubnetInput(String input) {
 }
 
 List<String> hostsFor(SubnetInfo info) {
-  final raw = info.cidr.trim();
-  if (raw.isEmpty) return const [];
-  if (raw.contains('/')) {
-    final range = subnetRange(info);
-    final usable = range.broadcast - range.network - 1;
-    if (usable <= 0) return const [];
-    final count = math.min(usable, 4096);
-    return List.generate(count, (i) => intToIpv4(range.network + i + 1));
-  }
-  final separator = raw.indexOf('-');
-  if (separator < 0) return const [];
-  final start = ipv4ToInt(raw.substring(0, separator).trim());
-  final end = ipv4ToInt(raw.substring(separator + 1).trim());
-  if (start == null || end == null || end < start) return const [];
-  final count = math.min(end - start + 1, 4096);
-  return List.generate(count, (i) => intToIpv4(start + i));
+  final range = _parseSubnetRange(info.cidr, enforceHostLimit: false);
+  if (range == null) return const [];
+  final count = math.min(range.count, 4096);
+  return List.generate(count, (i) => intToIpv4(range.startIp + i));
 }

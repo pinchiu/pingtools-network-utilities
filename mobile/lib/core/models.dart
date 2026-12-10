@@ -310,6 +310,42 @@ class SubnetConfig {
   });
 }
 
+/// An inclusive IPv4 host range plus the CIDR network it belongs to.
+class SubnetRange {
+  /// First host address of the range (inclusive), as a 32-bit integer.
+  final int startIp;
+
+  /// Last host address of the range (inclusive), as a 32-bit integer.
+  final int endIp;
+
+  /// Network (base) address of the enclosing subnet.
+  final int network;
+
+  /// Broadcast address of the enclosing subnet.
+  final int broadcast;
+
+  /// CIDR prefix length of the enclosing subnet.
+  final int prefixLength;
+
+  /// Whether the range was explicitly given as `a-b` rather than a CIDR.
+  final bool isRange;
+
+  const SubnetRange({
+    required this.startIp,
+    required this.endIp,
+    required this.network,
+    required this.broadcast,
+    required this.prefixLength,
+    this.isRange = false,
+  });
+
+  /// Number of host addresses inside this range.
+  int get count => endIp >= startIp ? endIp - startIp + 1 : 0;
+
+  /// Whether [ip] (as a 32-bit integer) falls inside this range.
+  bool containsIp(int ip) => ip >= startIp && ip <= endIp;
+}
+
 class LanHost {
   final String ip;
   final String? mac;
@@ -317,6 +353,8 @@ class LanHost {
   final double? rttMs;
   final List<int> openPorts;
   final bool isGateway;
+  final bool isLocal;
+  final String? probeMethod;
 
   const LanHost({
     required this.ip,
@@ -325,6 +363,8 @@ class LanHost {
     this.rttMs,
     this.openPorts = const [],
     this.isGateway = false,
+    this.isLocal = false,
+    this.probeMethod,
   });
 
   LanHost copyWith({
@@ -332,6 +372,9 @@ class LanHost {
     String? hostname,
     double? rttMs,
     List<int>? openPorts,
+    bool? isGateway,
+    bool? isLocal,
+    String? probeMethod,
   }) {
     return LanHost(
       ip: ip,
@@ -339,7 +382,9 @@ class LanHost {
       hostname: hostname ?? this.hostname,
       rttMs: rttMs ?? this.rttMs,
       openPorts: openPorts ?? this.openPorts,
-      isGateway: isGateway,
+      isGateway: isGateway ?? this.isGateway,
+      isLocal: isLocal ?? this.isLocal,
+      probeMethod: probeMethod ?? this.probeMethod,
     );
   }
 }
@@ -381,10 +426,17 @@ class SubnetScanProgress extends SubnetScanEvent {
   final int scanned;
   final int total;
   final List<LanHost> found;
+  final int probedHosts;
+  final int totalProbeHosts;
+  final String phase;
+
   const SubnetScanProgress({
     required this.scanned,
     required this.total,
     required this.found,
+    this.probedHosts = 0,
+    this.totalProbeHosts = 0,
+    this.phase = 'hosts',
   });
 }
 
@@ -451,6 +503,7 @@ class WifiDetails {
   final int? rssiDbm;
   final int? linkSpeedMbps;
   final int? frequencyMhz;
+  final int? signalPercent;
 
   const WifiDetails({
     this.ssid,
@@ -458,6 +511,7 @@ class WifiDetails {
     this.rssiDbm,
     this.linkSpeedMbps,
     this.frequencyMhz,
+    this.signalPercent,
   });
 }
 
@@ -471,6 +525,8 @@ class ConnectionInfo {
   final WifiDetails? wifi;
   final String? mobileOperator;
   final bool isVpn;
+  final String? deviceName;
+  final int? cellularSignalPercent;
 
   const ConnectionInfo({
     required this.connectionType,
@@ -482,6 +538,8 @@ class ConnectionInfo {
     this.wifi,
     this.mobileOperator,
     this.isVpn = false,
+    this.deviceName,
+    this.cellularSignalPercent,
   });
 }
 
@@ -581,4 +639,139 @@ class InstallOutcome {
   final InstallStatus status;
   final String? message;
   const InstallOutcome(this.status, [this.message]);
+}
+
+// ---------------------------------------------------------------------------
+// v2.1 dashboard + live telemetry models
+
+/// Raw telemetry sample returned by the native bridge (`networkTelemetry`).
+class NetworkTelemetry {
+  final int timestampMs;
+  final String? deviceName;
+  final String? wifiSsid;
+  final int? wifiSignalPercent;
+  final int? wifiRssiDbm;
+  final String? mobileOperator;
+  final int? cellularSignalPercent;
+  final int rxBytes;
+  final int txBytes;
+
+  const NetworkTelemetry({
+    required this.timestampMs,
+    this.deviceName,
+    this.wifiSsid,
+    this.wifiSignalPercent,
+    this.wifiRssiDbm,
+    this.mobileOperator,
+    this.cellularSignalPercent,
+    this.rxBytes = -1,
+    this.txBytes = -1,
+  });
+}
+
+enum WatcherState { pending, online, slow, offline }
+
+/// A single service endpoint watched on the dashboard (CF, GO, GH, ...).
+class ServiceWatcher {
+  final String code;
+  final String name;
+  final String host;
+  final int port;
+  final WatcherState state;
+  final double? rttMs;
+
+  const ServiceWatcher({
+    required this.code,
+    required this.name,
+    required this.host,
+    this.port = 443,
+    this.state = WatcherState.pending,
+    this.rttMs,
+  });
+
+  ServiceWatcher copyWith({
+    WatcherState? state,
+    double? rttMs,
+    bool clearRtt = false,
+  }) {
+    return ServiceWatcher(
+      code: code,
+      name: name,
+      host: host,
+      port: port,
+      state: state ?? this.state,
+      rttMs: clearRtt ? null : (rttMs ?? this.rttMs),
+    );
+  }
+}
+
+/// One point in the rolling Wi-Fi / cellular signal history.
+class SignalSample {
+  final int timestampMs;
+  final double? wifiPercent;
+  final double? cellularPercent;
+
+  const SignalSample({
+    required this.timestampMs,
+    this.wifiPercent,
+    this.cellularPercent,
+  });
+}
+
+/// One point in the rolling network traffic history.
+class TrafficSample {
+  final int timestampMs;
+  final double downBytesPerSec;
+  final double upBytesPerSec;
+
+  const TrafficSample({
+    required this.timestampMs,
+    required this.downBytesPerSec,
+    required this.upBytesPerSec,
+  });
+}
+
+/// Immutable view of everything the dashboard renders in one frame.
+class DashboardSnapshot {
+  final ConnectionInfo? connection;
+  final PublicIpInfo? publicInfo;
+  final String? deviceName;
+  final double? gatewayRttMs;
+  final double? internetRttMs;
+  final List<ServiceWatcher> watchers;
+  final List<SignalSample> signalHistory;
+  final List<TrafficSample> trafficHistory;
+  final List<double> subnetActivity;
+  final int activeSubnetHosts;
+  final String? wifiLabel;
+  final int? wifiPercent;
+  final String? cellularLabel;
+  final int? cellularPercent;
+  final double currentDownBps;
+  final double currentUpBps;
+  final bool loading;
+  final String? connectionError;
+  final String? publicError;
+
+  const DashboardSnapshot({
+    this.connection,
+    this.publicInfo,
+    this.deviceName,
+    this.gatewayRttMs,
+    this.internetRttMs,
+    this.watchers = const [],
+    this.signalHistory = const [],
+    this.trafficHistory = const [],
+    this.subnetActivity = const [],
+    this.activeSubnetHosts = 0,
+    this.wifiLabel,
+    this.wifiPercent,
+    this.cellularLabel,
+    this.cellularPercent,
+    this.currentDownBps = 0,
+    this.currentUpBps = 0,
+    this.loading = false,
+    this.connectionError,
+    this.publicError,
+  });
 }

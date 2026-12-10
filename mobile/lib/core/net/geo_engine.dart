@@ -14,19 +14,33 @@ class GeoEngine {
   static const String _userAgent = 'PingTools/2.0';
   static const int _maxBodyBytes = 256 * 1024;
 
-  static Future<PublicIpInfo> publicIp() async {
-    final primary = await _fetchIpwho('https://ipwho.is/');
+  /// Production API roots; tests may override these per call.
+  static const String defaultPrimaryBaseUrl = 'https://ipwho.is';
+  static const String defaultFallbackBaseUrl = 'https://ipapi.co';
+
+  static Future<PublicIpInfo> publicIp({
+    String? primaryBaseUrl,
+    String? fallbackBaseUrl,
+  }) async {
+    final primaryBase = _baseUrl(primaryBaseUrl, defaultPrimaryBaseUrl);
+    final fallbackBase = _baseUrl(fallbackBaseUrl, defaultFallbackBaseUrl);
+
+    final primary = await _fetchIpwho('$primaryBase/');
     if (primary != null) {
       return primary;
     }
-    final fallback = await _fetchIpapi('https://ipapi.co/json/');
+    final fallback = await _fetchIpapi('$fallbackBase/json/');
     if (fallback != null) {
       return fallback;
     }
     return const PublicIpInfo(error: 'Unable to fetch public IP information');
   }
 
-  static Future<PublicIpInfo> lookup(String ip) async {
+  static Future<PublicIpInfo> lookup(
+    String ip, {
+    String? primaryBaseUrl,
+    String? fallbackBaseUrl,
+  }) async {
     final input = ip.trim();
     if (input.isEmpty) {
       return const PublicIpInfo(error: 'Enter an IP address');
@@ -42,22 +56,36 @@ class GeoEngine {
       );
     }
 
+    final primaryBase = _baseUrl(primaryBaseUrl, defaultPrimaryBaseUrl);
+    final fallbackBase = _baseUrl(fallbackBaseUrl, defaultFallbackBaseUrl);
     final encoded = Uri.encodeComponent(input);
     final primary = await _fetchIpwho(
-      'https://ipwho.is/$encoded',
+      '$primaryBase/$encoded',
       fallbackIp: input,
     );
     if (primary != null) {
       return primary;
     }
     final fallback = await _fetchIpapi(
-      'https://ipapi.co/$encoded/json/',
+      '$fallbackBase/$encoded/json/',
       fallbackIp: input,
     );
     if (fallback != null) {
       return fallback;
     }
     return PublicIpInfo(ip: input, error: 'Geolocation lookup failed');
+  }
+
+  static String _baseUrl(String? override, String fallback) {
+    final value = override?.trim() ?? '';
+    if (value.isEmpty) {
+      return fallback;
+    }
+    var normalized = value;
+    while (normalized.endsWith('/')) {
+      normalized = normalized.substring(0, normalized.length - 1);
+    }
+    return normalized.isEmpty ? fallback : normalized;
   }
 
   static Future<PublicIpInfo?> _fetchIpwho(

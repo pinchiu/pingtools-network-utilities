@@ -12,7 +12,13 @@ import '../tool_registry.dart';
 import '../widgets.dart';
 
 class WolScreen extends StatefulWidget {
-  const WolScreen({super.key});
+  /// Optional MAC address that prefills the add-device field.
+  final String? initialMac;
+
+  /// Optional friendly name that prefills the add-device field.
+  final String? initialName;
+
+  const WolScreen({super.key, this.initialMac, this.initialName});
 
   @override
   State<WolScreen> createState() => _WolScreenState();
@@ -24,7 +30,10 @@ class _WolScreenState extends State<WolScreen> {
   @override
   void initState() {
     super.initState();
-    _viewModel = _WolViewModel();
+    _viewModel = _WolViewModel(
+      initialMac: widget.initialMac,
+      initialName: widget.initialName,
+    );
   }
 
   @override
@@ -302,7 +311,11 @@ class _WolViewModel extends ChangeNotifier {
   _WolIssue? issue;
   bool _disposed = false;
 
-  _WolViewModel() {
+  _WolViewModel({String? initialMac, String? initialName}) {
+    final mac = initialMac?.trim() ?? '';
+    if (mac.isNotEmpty) macController.text = mac;
+    final name = initialName?.trim() ?? '';
+    if (name.isNotEmpty) nameController.text = name;
     _reload();
     nameController.addListener(
       () => AppSettings.instance.rememberInput('wol_name', nameController.text),

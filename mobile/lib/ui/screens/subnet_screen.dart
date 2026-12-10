@@ -11,11 +11,18 @@ import '../localization.dart';
 import '../tool_registry.dart';
 import '../theme.dart';
 import '../widgets.dart';
+import 'http_screen.dart';
+import 'ping_screen.dart';
+import 'port_scanner_screen.dart';
+import 'wol_screen.dart';
 
 const String _historyKey = 'subnet';
 const int _maxRenderedHosts = 200;
 
 enum SubnetSuggestionKind { gateway, local, subnet }
+
+/// Host list ordering offered by the subnet results header.
+enum SubnetHostSort { ip, rtt, ports }
 
 class SubnetSuggestion {
   final SubnetSuggestionKind kind;
@@ -31,13 +38,17 @@ class SubnetSuggestion {
 
 /// Presentation state for the subnet scanner.
 class SubnetViewModel extends ChangeNotifier {
-  SubnetViewModel() {
+  SubnetViewModel({this.probeAdapter}) {
     _recent = AppSettings.instance.recent(_historyKey);
   }
+
+  /// Optional deterministic discovery seam used by widget tests.
+  final SubnetProbeAdapter? probeAdapter;
 
   final TextEditingController cidrController = TextEditingController(
     text: AppSettings.instance.inputOrDefault('subnet', ''),
   );
+  final TextEditingController filterController = TextEditingController();
 
   SubnetInfo? _detected;
   bool _detecting = false;
@@ -58,6 +69,16 @@ class SubnetViewModel extends ChangeNotifier {
   bool _disposed = false;
   int _runId = 0;
 
+  String _phase = 'hosts';
+  int _probedHosts = 0;
+  int _totalProbeHosts = 0;
+  bool _stopped = false;
+  Stopwatch? _scanWatch;
+
+  String _filter = '';
+  SubnetHostSort _sort = SubnetHostSort.ip;
+  bool _showAllHosts = false;
+
   SubnetInfo? get detected => _detected;
   bool get detecting => _detecting;
   String? get detectError => _detectError;
@@ -72,7 +93,22 @@ class SubnetViewModel extends ChangeNotifier {
   String? get gateway => _gateway;
   List<String> get recent => _recent;
 
+  String get phase => _phase;
+  int get probedHosts => _probedHosts;
+  int get totalProbeHosts => _totalProbeHosts;
+  bool get stopped => _stopped;
+
+  String get filter => _filter;
+  SubnetHostSort get sort => _sort;
+  bool get showAllHosts => _showAllHosts;
+
   double get progress => _total <= 0 ? 0 : (_scanned / _total).clamp(0.0, 1.0);
+
+  double get portProgress => _totalProbeHosts <= 0
+      ? 0
+      : (_probedHosts / _totalProbeHosts).clamp(0.0, 1.0);
+
+  bool get probingPorts => _phase == 'ports';
 
   /// Number of usable addresses for the current input, or 0 when invalid.
   int get plannedHosts {
@@ -81,9 +117,22 @@ class SubnetViewModel extends ChangeNotifier {
     return _usableTotal(info);
   }
 
+  /// Hosts after the current filter and sort, before the render cap.
+  int get matchingHostCount => _arrangeHosts().length;
+
+  /// Hosts actually rendered: filtered, sorted, and capped unless "Show all".
+  List<LanHost> get visibleHosts {
+    final arranged = _arrangeHosts();
+    if (_showAllHosts || arranged.length <= _maxRenderedHosts) {
+      return List<LanHost>.unmodifiable(arranged);
+    }
+    return List<LanHost>.unmodifiable(arranged.take(_maxRenderedHosts));
+  }
+
   @override
   void dispose() {
     _disposed = true;
+    _scanWatch?.stop();
     unawaited(
       AppSettings.instance.rememberInputNow('subnet', cidrController.text),
     );
@@ -93,6 +142,7 @@ class SubnetViewModel extends ChangeNotifier {
       // The stream may already be closed.
     }
     cidrController.dispose();
+    filterController.dispose();
     super.dispose();
   }
 
@@ -104,32 +154,69 @@ class SubnetViewModel extends ChangeNotifier {
     final info = _detected;
     if (info == null) return const [];
     final out = <SubnetSuggestion>[];
-    void add(SubnetSuggestionKind kind, String value, String cidr) {
-      if (cidr.trim().isEmpty) return;
-      if (out.any((item) => item.cidr == cidr)) return;
-      out.add(SubnetSuggestion(kind: kind, value: value, cidr: cidr));
+    final seen = <String>{};
+    final prefix = info.prefixLength;
+
+    String? networkKey(String ip) {
+      final value = ipv4ToInt(ip);
+      if (value == null) return null;
+      return '${intToIpv4(value & prefixMask(prefix))}/$prefix';
     }
 
-    final prefix = info.prefixLength;
+    final subnetIp = info.cidr.split('/').first.trim();
+    final subnetKey = networkKey(subnetIp);
+    if (subnetKey != null) seen.add(subnetKey);
+    if (info.cidr.trim().isNotEmpty) {
+      out.add(
+        SubnetSuggestion(
+          kind: SubnetSuggestionKind.subnet,
+          value: info.cidr,
+          cidr: info.cidr,
+        ),
+      );
+    }
+
     final gateway = info.gateway;
     if (gateway != null && isValidIpv4(gateway)) {
-      add(SubnetSuggestionKind.gateway, gateway, '$gateway/$prefix');
+      final key = networkKey(gateway);
+      if (key != null && seen.add(key)) {
+        out.add(
+          SubnetSuggestion(
+            kind: SubnetSuggestionKind.gateway,
+            value: gateway,
+            cidr: '$gateway/$prefix',
+          ),
+        );
+      }
     }
     if (isValidIpv4(info.localIp)) {
-      add(SubnetSuggestionKind.local, info.localIp, '${info.localIp}/$prefix');
+      final key = networkKey(info.localIp);
+      if (key != null && seen.add(key)) {
+        out.add(
+          SubnetSuggestion(
+            kind: SubnetSuggestionKind.local,
+            value: info.localIp,
+            cidr: '${info.localIp}/$prefix',
+          ),
+        );
+      }
     }
-    add(SubnetSuggestionKind.subnet, info.cidr, info.cidr);
     return out;
   }
 
-  Future<void> detect() async {
+  /// Detects the current LAN subnet.
+  ///
+  /// When [forceApply] is true the detected CIDR overwrites the input even if
+  /// the user already typed something (explicit Detect tap). The initial
+  /// auto-detection leaves a remembered input untouched.
+  Future<void> detect({bool forceApply = false}) async {
     if (_detecting) return;
     _detecting = true;
     _detectError = null;
     _notify();
     SubnetInfo? info;
     try {
-      info = await SubnetScanner.detectLocalSubnet();
+      info = await SubnetScanner.detectLocalSubnet(adapter: probeAdapter);
     } catch (_) {
       info = null;
     }
@@ -142,14 +229,31 @@ class SubnetViewModel extends ChangeNotifier {
     }
     _detected = info;
     _gateway = info.gateway;
-    if (!_cidrTouched &&
-        !_scanning &&
-        _info == null &&
-        cidrController.text.trim().isEmpty) {
+    final shouldApply =
+        forceApply ||
+        (!_cidrTouched &&
+            !_scanning &&
+            _info == null &&
+            cidrController.text.trim().isEmpty);
+    if (shouldApply) {
       cidrController.text = info.cidr;
       cidrController.selection = TextSelection.collapsed(
         offset: info.cidr.length,
       );
+      unawaited(AppSettings.instance.rememberInputNow('subnet', info.cidr));
+      if (!_scanning) {
+        _info = null;
+        _hosts = const [];
+        _scanned = 0;
+        _total = 0;
+        _durationMs = 0;
+        _error = null;
+        _stopped = false;
+        _phase = 'hosts';
+        _probedHosts = 0;
+        _totalProbeHosts = 0;
+        _scanWatch = null;
+      }
     }
     _notify();
   }
@@ -164,6 +268,11 @@ class SubnetViewModel extends ChangeNotifier {
     _total = 0;
     _durationMs = 0;
     _error = null;
+    _stopped = false;
+    _phase = 'hosts';
+    _probedHosts = 0;
+    _totalProbeHosts = 0;
+    _scanWatch = null;
     _notify();
   }
 
@@ -182,14 +291,42 @@ class SubnetViewModel extends ChangeNotifier {
     _notify();
   }
 
+  void setFilter(String value) {
+    if (_filter == value) return;
+    _filter = value;
+    _notify();
+  }
+
+  void setSort(SubnetHostSort value) {
+    if (_sort == value) return;
+    _sort = value;
+    _notify();
+  }
+
+  void setShowAllHosts(bool value) {
+    if (_showAllHosts == value) return;
+    _showAllHosts = value;
+    _notify();
+  }
+
   Future<void> scan() async {
     if (_scanning) return;
     final input = cidrController.text.trim();
     final info = parseSubnetInput(input);
     unawaited(AppSettings.instance.rememberInputNow('subnet', input));
-    final usable = info == null ? 0 : _usableTotal(info);
-    if (info == null || usable <= 0 || usable > 4096) {
+    if (info == null) {
+      _error = _inputProblem(input);
+      _notify();
+      return;
+    }
+    final usable = _usableTotal(info);
+    if (usable <= 0) {
       _error = 'invalidInput';
+      _notify();
+      return;
+    }
+    if (usable > 4096) {
+      _error = 'tooLarge';
       _notify();
       return;
     }
@@ -197,12 +334,19 @@ class SubnetViewModel extends ChangeNotifier {
     _subscription = null;
     final run = ++_runId;
     _scanning = true;
+    _detectError = null;
     _error = null;
+    _stopped = false;
     _hosts = const [];
     _scanned = 0;
     _total = usable;
     _durationMs = 0;
+    _phase = 'hosts';
+    _probedHosts = 0;
+    _totalProbeHosts = 0;
     _info = info;
+    _scanWatch?.stop();
+    _scanWatch = Stopwatch()..start();
     _notify();
     try {
       await old?.cancel();
@@ -212,7 +356,8 @@ class SubnetViewModel extends ChangeNotifier {
     if (_disposed || run != _runId) return;
     _subscription =
         SubnetScanner.scan(
-          SubnetConfig(cidr: info.cidr, includePortProbe: _includePortProbe),
+          SubnetConfig(cidr: input, includePortProbe: _includePortProbe),
+          adapter: probeAdapter,
         ).listen(
           (event) => _onEvent(run, event),
           onError: (Object error, StackTrace stackTrace) =>
@@ -226,6 +371,10 @@ class SubnetViewModel extends ChangeNotifier {
     if (!_scanning) return;
     _runId += 1;
     _scanning = false;
+    _stopped = true;
+    _durationMs = _scanWatch?.elapsedMilliseconds ?? _durationMs;
+    _scanWatch?.stop();
+    _scanWatch = null;
     _notify();
     final sub = _subscription;
     _subscription = null;
@@ -243,22 +392,40 @@ class SubnetViewModel extends ChangeNotifier {
     switch (event) {
       case SubnetScanStarted(:final info):
         _info = info;
-        _gateway = info.gateway ?? _gateway;
+        _gateway = info.gateway;
         if (info.totalHosts > 0) _total = info.totalHosts;
-      case SubnetScanProgress(:final scanned, :final total, :final found):
+      case SubnetScanProgress(
+        :final scanned,
+        :final total,
+        :final found,
+        :final phase,
+        :final probedHosts,
+        :final totalProbeHosts,
+      ):
         _scanned = scanned;
         if (total > 0) _total = total;
         _hosts = _sorted(found);
+        _phase = phase;
+        _probedHosts = probedHosts;
+        _totalProbeHosts = totalProbeHosts;
       case SubnetScanFinished(:final hosts, :final durationMs):
         _scanning = false;
         _hosts = _sorted(hosts);
         _durationMs = durationMs;
         _error = null;
+        _stopped = false;
+        _phase = 'hosts';
+        _scanWatch?.stop();
+        _scanWatch = null;
         _subscription = null;
         unawaited(_remember(_info?.cidr ?? cidrController.text.trim()));
       case SubnetScanFailed(:final message):
         _scanning = false;
         _error = message;
+        _stopped = false;
+        _durationMs = _scanWatch?.elapsedMilliseconds ?? _durationMs;
+        _scanWatch?.stop();
+        _scanWatch = null;
         _subscription = null;
     }
     _notify();
@@ -269,6 +436,9 @@ class SubnetViewModel extends ChangeNotifier {
     _scanning = false;
     _subscription = null;
     _error = 'network';
+    _durationMs = _scanWatch?.elapsedMilliseconds ?? _durationMs;
+    _scanWatch?.stop();
+    _scanWatch = null;
     _notify();
   }
 
@@ -278,7 +448,54 @@ class SubnetViewModel extends ChangeNotifier {
     if (!_scanning) return;
     _scanning = false;
     _error = 'ended';
+    _durationMs = _scanWatch?.elapsedMilliseconds ?? _durationMs;
+    _scanWatch?.stop();
+    _scanWatch = null;
     _notify();
+  }
+
+  List<LanHost> _arrangeHosts() {
+    final query = _filter.trim().toLowerCase();
+    final list = _hosts.where((host) => _matches(host, query)).toList();
+    int byIp(LanHost a, LanHost b) =>
+        (ipv4ToInt(a.ip) ?? 0).compareTo(ipv4ToInt(b.ip) ?? 0);
+    switch (_sort) {
+      case SubnetHostSort.ip:
+        list.sort(byIp);
+      case SubnetHostSort.rtt:
+        list.sort((a, b) {
+          final left = a.rttMs;
+          final right = b.rttMs;
+          if (left == null && right == null) return byIp(a, b);
+          if (left == null) return 1;
+          if (right == null) return -1;
+          final cmp = left.compareTo(right);
+          return cmp == 0 ? byIp(a, b) : cmp;
+        });
+      case SubnetHostSort.ports:
+        list.sort((a, b) {
+          final cmp = b.openPorts.length.compareTo(a.openPorts.length);
+          return cmp == 0 ? byIp(a, b) : cmp;
+        });
+    }
+    return list;
+  }
+
+  static bool _matches(LanHost host, String query) {
+    if (query.isEmpty) return true;
+    if (host.ip.contains(query)) return true;
+    final name = host.hostname?.toLowerCase();
+    if (name != null && name.contains(query)) return true;
+    final mac = host.mac?.toLowerCase();
+    if (mac != null && mac.contains(query)) return true;
+    final method = host.probeMethod?.toLowerCase();
+    if (method != null && method.contains(query)) return true;
+    for (final port in host.openPorts) {
+      if ('$port'.contains(query)) return true;
+      final service = serviceNameForPort(port).toLowerCase();
+      if (service.isNotEmpty && service.contains(query)) return true;
+    }
+    return false;
   }
 
   static List<LanHost> _sorted(List<LanHost> hosts) {
@@ -290,10 +507,51 @@ class SubnetViewModel extends ChangeNotifier {
   static int _usableTotal(SubnetInfo info) {
     if (info.cidr.contains('/')) {
       final range = subnetRange(info);
+      if (range.prefix >= 31) {
+        return range.broadcast - range.network + 1;
+      }
       final usable = range.broadcast - range.network - 1;
       return usable < 0 ? 0 : usable;
     }
     return info.totalHosts;
+  }
+
+  /// Distinguishes malformed input from a valid target that exceeds 4096 hosts.
+  static String _inputProblem(String input) {
+    final value = input.trim();
+    if (value.isEmpty) return 'invalidInput';
+
+    final slash = value.indexOf('/');
+    if (slash >= 0) {
+      if (value.indexOf('/', slash + 1) >= 0) return 'invalidInput';
+      final address = value.substring(0, slash).trim();
+      final prefix = int.tryParse(value.substring(slash + 1).trim());
+      if (!isValidIpv4(address) || prefix == null) return 'invalidInput';
+      if (prefix < 8 || prefix > 30) return 'invalidInput';
+      final usable = (1 << (32 - prefix)) - 2;
+      return usable > 4096 ? 'tooLarge' : 'invalidInput';
+    }
+
+    final dash = value.indexOf('-');
+    if (dash >= 0) {
+      if (value.indexOf('-', dash + 1) >= 0) return 'invalidInput';
+      final startText = value.substring(0, dash).trim();
+      final endText = value.substring(dash + 1).trim();
+      if (!isValidIpv4(startText)) return 'invalidInput';
+      final start = ipv4ToInt(startText)!;
+      int? end;
+      if (endText.contains('.')) {
+        if (isValidIpv4(endText)) end = ipv4ToInt(endText);
+      } else if (RegExp(r'^\d{1,3}$').hasMatch(endText)) {
+        final octet = int.tryParse(endText);
+        if (octet != null && octet <= 255) {
+          end = (start & 0xFFFFFF00) | octet;
+        }
+      }
+      if (end == null || end < start) return 'invalidInput';
+      return end - start + 1 > 4096 ? 'tooLarge' : 'invalidInput';
+    }
+    return 'invalidInput';
   }
 
   Future<void> _remember(String value) async {
@@ -309,14 +567,19 @@ class SubnetViewModel extends ChangeNotifier {
 }
 
 class SubnetScreen extends StatefulWidget {
-  const SubnetScreen({super.key});
+  const SubnetScreen({super.key, this.probeAdapter});
+
+  /// Optional deterministic discovery seam used by widget tests.
+  final SubnetProbeAdapter? probeAdapter;
 
   @override
   State<SubnetScreen> createState() => _SubnetScreenState();
 }
 
+enum _HostAction { ping, portScan, httpInspect, wakeOnLan, copyIp }
+
 class _SubnetScreenState extends State<SubnetScreen> {
-  final SubnetViewModel _vm = SubnetViewModel();
+  late final SubnetViewModel _vm;
   Timer? _copiedTimer;
   bool _copied = false;
 
@@ -325,6 +588,7 @@ class _SubnetScreenState extends State<SubnetScreen> {
   @override
   void initState() {
     super.initState();
+    _vm = SubnetViewModel(probeAdapter: widget.probeAdapter);
     _vm.detect();
   }
 
@@ -351,6 +615,7 @@ class _SubnetScreenState extends State<SubnetScreen> {
     final lines = <String>[];
     for (final host in hosts) {
       final parts = <String>[host.ip];
+      if (host.isLocal) parts.add('local');
       if (host.isGateway || host.ip == _vm.gateway) parts.add('gateway');
       if (host.mac != null) parts.add(host.mac!);
       if (host.hostname != null) parts.add(host.hostname!);
@@ -368,14 +633,115 @@ class _SubnetScreenState extends State<SubnetScreen> {
     _flashCopied();
   }
 
+  void _push(Widget screen) {
+    if (!mounted) return;
+    Navigator.of(context)
+        .push(CupertinoPageRoute<void>(builder: (_) => screen));
+  }
+
+  Future<void> _showHostActions(LanHost host) async {
+    final action = await showCupertinoModalPopup<_HostAction>(
+      context: context,
+      builder: (sheetContext) => CupertinoActionSheet(
+        title: Text(
+          host.ip,
+          style: const TextStyle(fontFamily: 'monospace', fontSize: 15),
+        ),
+        message: Text(
+          host.hostname ??
+              context.tr('Choose an action for this host', '選擇要對這台主機執行的動作'),
+        ),
+        actions: [
+          CupertinoActionSheetAction(
+            onPressed: () => Navigator.of(sheetContext).pop(_HostAction.ping),
+            child: _sheetLabel(
+              CupertinoIcons.wifi,
+              context.tr('Ping', 'Ping 測試'),
+            ),
+          ),
+          CupertinoActionSheetAction(
+            onPressed: () =>
+                Navigator.of(sheetContext).pop(_HostAction.portScan),
+            child: _sheetLabel(
+              CupertinoIcons.square_grid_2x2,
+              context.tr('Port Scan', '連接埠掃描'),
+            ),
+          ),
+          CupertinoActionSheetAction(
+            onPressed: () =>
+                Navigator.of(sheetContext).pop(_HostAction.httpInspect),
+            child: _sheetLabel(
+              CupertinoIcons.link,
+              context.tr('HTTP Inspect', 'HTTP 檢查'),
+            ),
+          ),
+          if (host.mac != null)
+            CupertinoActionSheetAction(
+              onPressed: () =>
+                  Navigator.of(sheetContext).pop(_HostAction.wakeOnLan),
+              child: _sheetLabel(
+                CupertinoIcons.power,
+                context.tr('Wake-on-LAN', '網路喚醒'),
+              ),
+            ),
+          CupertinoActionSheetAction(
+            onPressed: () => Navigator.of(sheetContext).pop(_HostAction.copyIp),
+            child: _sheetLabel(
+              CupertinoIcons.doc_on_doc,
+              context.tr('Copy IP', '複製 IP'),
+            ),
+          ),
+        ],
+        cancelButton: CupertinoActionSheetAction(
+          onPressed: () => Navigator.of(sheetContext).pop(),
+          child: Text(context.tr('Cancel', '取消')),
+        ),
+      ),
+    );
+    if (!mounted || action == null) return;
+    switch (action) {
+      case _HostAction.ping:
+        _push(PingScreen(initialHost: host.ip));
+      case _HostAction.portScan:
+        _push(PortScannerScreen(initialHost: host.ip));
+      case _HostAction.httpInspect:
+        _push(HttpScreen(initialUrl: 'http://${host.ip}'));
+      case _HostAction.wakeOnLan:
+        final mac = host.mac;
+        if (mac == null) return;
+        _push(
+          WolScreen(initialMac: mac, initialName: host.hostname ?? host.ip),
+        );
+      case _HostAction.copyIp:
+        try {
+          await Clipboard.setData(ClipboardData(text: host.ip));
+          HapticFeedback.selectionClick();
+        } catch (_) {
+          // Clipboard access can be unavailable on some platforms.
+        }
+    }
+  }
+
+  Widget _sheetLabel(IconData icon, String label) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [Icon(icon, size: 18), const SizedBox(width: 8), Text(label)],
+    );
+  }
+
   String _errorText(BuildContext context, String? error) {
     if (error == null) return '';
+    if (error == 'tooLarge' || error.contains('too large')) {
+      return context.tr(
+        'That subnet is too large (max 4096 hosts). Try a /20 or a smaller range.',
+        '此子網路過大（最多 4096 台主機）。請改用 /20 或更小的範圍。',
+      );
+    }
     if (error.contains('Invalid subnet') ||
-        error.contains('too large') ||
         error.contains('does not contain')) {
       return context.tr(
-        'Enter a valid CIDR or range (/8 to /30, max 4096 hosts).',
-        '請輸入有效的 CIDR 或範圍（/8 至 /30，最多 4096 台主機）。',
+        'Enter a valid CIDR, IP range, or single IP (max 4096 hosts).',
+        '請輸入有效的 CIDR、IP 範圍或單一 IP（最多 4096 台主機）。',
       );
     }
     if (error.contains('Unable to run ping')) {
@@ -387,8 +753,8 @@ class _SubnetScreenState extends State<SubnetScreen> {
     switch (error) {
       case 'invalidInput':
         return context.tr(
-          'Enter a valid CIDR or range (/8 to /30, max 4096 hosts).',
-          '請輸入有效的 CIDR 或範圍（/8 至 /30，最多 4096 台主機）。',
+          'Enter a valid CIDR, IP range, or single IP (max 4096 hosts).',
+          '請輸入有效的 CIDR、IP 範圍或單一 IP（最多 4096 台主機）。',
         );
       case 'network':
         return context.tr(
@@ -426,11 +792,11 @@ class _SubnetScreenState extends State<SubnetScreen> {
         listenable: _vm,
         builder: (context, _) {
           final hosts = _vm.hosts;
+          final visible = _vm.visibleHosts;
+          final matching = _vm.matchingHostCount;
           final info = _vm.info;
           final error = _vm.error;
-          final visible = hosts.length > _maxRenderedHosts
-              ? hosts.take(_maxRenderedHosts).toList()
-              : hosts;
+          final portPhase = _vm.probingPorts && _vm.totalProbeHosts > 0;
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -489,7 +855,7 @@ class _SubnetScreenState extends State<SubnetScreen> {
                               ? null
                               : () {
                                   FocusScope.of(context).unfocus();
-                                  _vm.detect();
+                                  _vm.detect(forceApply: true);
                                 },
                           child: Text(
                             context.tr('Retry', '重試'),
@@ -544,7 +910,7 @@ class _SubnetScreenState extends State<SubnetScreen> {
                             ? null
                             : () {
                                 FocusScope.of(context).unfocus();
-                                _vm.detect();
+                                _vm.detect(forceApply: true);
                               },
                         child: Icon(
                           CupertinoIcons.location,
@@ -660,6 +1026,50 @@ class _SubnetScreenState extends State<SubnetScreen> {
                 ErrorBanner(_errorText(context, error)),
                 const SizedBox(height: 12),
               ],
+              if (_vm.stopped && !_vm.scanning) ...[
+                AppCard(
+                  color: p.warning.withValues(alpha: 0.08),
+                  padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(
+                        CupertinoIcons.pause_circle,
+                        size: 18,
+                        color: p.warning,
+                      ),
+                      const SizedBox(width: 9),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              context.tr('Scan stopped', '掃描已停止'),
+                              style: TextStyle(
+                                color: p.text,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              '${context.tr('Stopped after', '已於')} '
+                              '${formatDuration(_vm.durationMs)} · '
+                              '${context.tr('${hosts.length} hosts found', '找到 ${hosts.length} 台主機')}',
+                              style: TextStyle(
+                                color: p.muted,
+                                fontSize: 11,
+                                height: 1.35,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 12),
+              ],
               if (_vm.scanning) ...[
                 AppCard(
                   padding: const EdgeInsets.symmetric(
@@ -675,29 +1085,33 @@ class _SubnetScreenState extends State<SubnetScreen> {
                           const SizedBox(width: 10),
                           Expanded(
                             child: Text(
-                              context.tr('Scanning subnet…', '正在掃描子網路…'),
+                              portPhase
+                                  ? context.tr('Probing ports…', '正在探測連接埠…')
+                                  : context.tr('Scanning subnet…', '正在掃描子網路…'),
                               style: TextStyle(color: p.text, fontSize: 13),
                             ),
                           ),
                           MonoText(
-                            '${_vm.scanned} / ${_vm.total}',
+                            portPhase
+                                ? '${_vm.probedHosts} / ${_vm.totalProbeHosts}'
+                                : '${_vm.scanned} / ${_vm.total}',
                             size: 12,
                             color: p.muted,
                           ),
                         ],
                       ),
                       const SizedBox(height: 10),
-                      ProgressTrack(_vm.progress, color: _accent),
+                      ProgressTrack(
+                        portPhase ? _vm.portProgress : _vm.progress,
+                        color: _accent,
+                      ),
                       const SizedBox(height: 8),
                       Text(
-                        _vm.includePortProbe &&
-                                _vm.total > 0 &&
-                                _vm.scanned >= _vm.total
-                            ? context.tr(
-                                'Host scan complete — probing common ports…',
-                                '主機掃描完成 — 正在探測常用連接埠…',
-                              )
-                            : '${hosts.length} ${context.tr('hosts found', '台主機找到')}',
+                        portPhase
+                            ? '${context.tr('Probing common ports', '正在探測常用連接埠')}'
+                                  ' · ${_vm.probedHosts}/${_vm.totalProbeHosts}'
+                            : '${hosts.length} '
+                                  '${context.tr('hosts found', '台主機找到')}',
                         style: TextStyle(color: p.muted, fontSize: 11),
                       ),
                     ],
@@ -757,7 +1171,7 @@ class _SubnetScreenState extends State<SubnetScreen> {
                       Expanded(
                         child: StatTile(
                           label: context.tr('Duration', '耗時'),
-                          value: _vm.durationMs > 0
+                          value: (_vm.durationMs > 0 || _vm.stopped)
                               ? formatDuration(_vm.durationMs)
                               : '--',
                           accent: _accent,
@@ -773,37 +1187,131 @@ class _SubnetScreenState extends State<SubnetScreen> {
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(color: p.muted, fontSize: 11),
                   ),
+                  if (hosts.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    AppField(
+                      label: context.tr('Filter hosts', '篩選主機'),
+                      controller: _vm.filterController,
+                      placeholder: context.tr(
+                        'IP, name, MAC or port',
+                        'IP、名稱、MAC 或連接埠',
+                      ),
+                      monospace: true,
+                      onChanged: _vm.setFilter,
+                    ),
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        Text(
+                          context.tr('Sort', '排序'),
+                          style: TextStyle(
+                            color: p.muted,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: CupertinoSegmentedControl<SubnetHostSort>(
+                            groupValue: _vm.sort,
+                            onValueChanged: _vm.setSort,
+                            borderColor: p.border,
+                            unselectedColor: p.card,
+                            selectedColor: _accent,
+                            children: {
+                              SubnetHostSort.ip: _sortSegment(
+                                context,
+                                'IP',
+                                SubnetHostSort.ip,
+                              ),
+                              SubnetHostSort.rtt: _sortSegment(
+                                context,
+                                'RTT',
+                                SubnetHostSort.rtt,
+                              ),
+                              SubnetHostSort.ports: _sortSegment(
+                                context,
+                                context.tr('Ports', '連接埠'),
+                                SubnetHostSort.ports,
+                              ),
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (matching > _maxRenderedHosts) ...[
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              _vm.showAllHosts
+                                  ? context.tr(
+                                      'Showing all $matching hosts.',
+                                      '顯示全部 $matching 台主機。',
+                                    )
+                                  : context.tr(
+                                      'Showing first $_maxRenderedHosts of '
+                                          '$matching hosts.',
+                                      '僅顯示前 $_maxRenderedHosts / '
+                                          '$matching 台主機。',
+                                    ),
+                              style: TextStyle(color: p.muted, fontSize: 11),
+                            ),
+                          ),
+                          Semantics(
+                            label: context.tr('Show all', '顯示全部'),
+                            child: SizedBox(
+                              height: 40,
+                              child: Center(
+                                child: CupertinoSwitch(
+                                  value: _vm.showAllHosts,
+                                  onChanged: _vm.setShowAllHosts,
+                                  activeTrackColor: _accent,
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            context.tr('Show all', '顯示全部'),
+                            style: TextStyle(color: p.muted, fontSize: 11),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ],
                   const SizedBox(height: 10),
                 ],
-                if (visible.isEmpty && !_vm.scanning)
-                  EmptyState(
-                    icon: CupertinoIcons.antenna_radiowaves_left_right,
-                    title: context.tr('No hosts found', '未找到主機'),
-                    body: context.tr(
-                      'Try a wider range, or confirm this device is on the same Wi-Fi or LAN.',
-                      '嘗試更大的範圍，或確認本機連線到同一個 Wi-Fi 或區域網路。',
+                if (visible.isEmpty && !_vm.scanning) ...[
+                  if (hosts.isNotEmpty)
+                    EmptyState(
+                      icon: CupertinoIcons.search,
+                      title: context.tr('No matching hosts', '沒有符合的主機'),
+                      body: context.tr(
+                        'Try a different filter, or clear it to see every host.',
+                        '嘗試其他篩選條件，或清除篩選以顯示所有主機。',
+                      ),
+                    )
+                  else if (!_vm.stopped)
+                    EmptyState(
+                      icon: CupertinoIcons.antenna_radiowaves_left_right,
+                      title: context.tr('No hosts found', '未找到主機'),
+                      body: context.tr(
+                        'Try a wider range, or confirm this device is on the same Wi-Fi or LAN.',
+                        '嘗試更大的範圍，或確認本機連線到同一個 Wi-Fi 或區域網路。',
+                      ),
                     ),
-                  )
-                else
+                ] else
                   for (final host in visible) ...[
                     _HostCard(
                       host: host,
                       gateway: _vm.gateway,
                       accent: _accent,
+                      onTap: () => _showHostActions(host),
                     ),
                     const SizedBox(height: 8),
                   ],
-                if (hosts.length > visible.length)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 4),
-                    child: Text(
-                      context.tr(
-                        'Showing first ${visible.length} of ${hosts.length} hosts.',
-                        '僅顯示前 ${visible.length} / ${hosts.length} 台主機。',
-                      ),
-                      style: TextStyle(color: p.muted, fontSize: 11),
-                    ),
-                  ),
                 if (hosts.isNotEmpty) ...[
                   const SizedBox(height: 10),
                   Row(
@@ -865,21 +1373,62 @@ class _SubnetScreenState extends State<SubnetScreen> {
       ),
     );
   }
+
+  Widget _sortSegment(
+    BuildContext context,
+    String label,
+    SubnetHostSort value,
+  ) {
+    final p = context.palette;
+    final selected = _vm.sort == value;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+      child: Text(
+        label,
+        style: TextStyle(
+          color: selected ? p.onPrimary : p.text,
+          fontSize: 11.5,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+  }
 }
 
 class _HostCard extends StatelessWidget {
   final LanHost host;
   final String? gateway;
   final Color accent;
+  final VoidCallback? onTap;
 
-  const _HostCard({required this.host, required this.accent, this.gateway});
+  const _HostCard({
+    required this.host,
+    required this.accent,
+    this.gateway,
+    this.onTap,
+  });
+
+  String? _probeLabel() {
+    switch (host.probeMethod?.toLowerCase()) {
+      case 'icmp':
+        return 'ICMP';
+      case 'tcp':
+        return 'TCP';
+      case 'arp':
+        return 'ARP';
+      default:
+        return null;
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
     final isGateway = host.isGateway || host.ip == gateway;
+    final probe = _probeLabel();
     return AppCard(
       padding: const EdgeInsets.all(14),
+      onTap: onTap,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -893,7 +1442,9 @@ class _HostCard extends StatelessWidget {
                   borderRadius: BorderRadius.circular(11),
                 ),
                 child: Icon(
-                  isGateway
+                  host.isLocal
+                      ? CupertinoIcons.phone
+                      : isGateway
                       ? CupertinoIcons.wifi
                       : CupertinoIcons.desktopcomputer,
                   size: 18,
@@ -916,6 +1467,8 @@ class _HostCard extends StatelessWidget {
                   ],
                 ),
               ),
+              if (onTap != null)
+                Icon(CupertinoIcons.chevron_right, size: 16, color: p.muted),
             ],
           ),
           const SizedBox(height: 10),
@@ -923,7 +1476,10 @@ class _HostCard extends StatelessWidget {
             spacing: 6,
             runSpacing: 6,
             children: [
+              if (host.isLocal)
+                Pill(context.tr('This device', '本機'), color: accent),
               if (isGateway) Pill(context.tr('Gateway', '閘道'), color: accent),
+              if (probe != null) Pill(probe, color: p.primary),
               if (host.rttMs != null)
                 Pill(fmtLatency(host.rttMs!), color: p.success),
               Pill(
@@ -937,6 +1493,8 @@ class _HostCard extends StatelessWidget {
                       : '$port · ${serviceNameForPort(port)}',
                   color: accent,
                 ),
+              if (host.openPorts.length > 10)
+                Pill('+${host.openPorts.length - 10}', color: p.muted),
             ],
           ),
         ],

@@ -13,7 +13,11 @@ import '../tool_registry.dart';
 import '../widgets.dart';
 
 class HttpScreen extends StatefulWidget {
-  const HttpScreen({super.key});
+  const HttpScreen({super.key, this.initialUrl});
+
+  /// Optional URL prefilled when one tool launches another (for example the
+  /// subnet scanner's "HTTP Inspect" action).
+  final String? initialUrl;
 
   @override
   State<HttpScreen> createState() => _HttpScreenState();
@@ -27,7 +31,7 @@ class _HttpScreenState extends State<HttpScreen> {
   @override
   void initState() {
     super.initState();
-    _viewModel = _HttpViewModel();
+    _viewModel = _HttpViewModel(initialUrl: widget.initialUrl);
   }
 
   @override
@@ -233,7 +237,13 @@ class _HttpViewModel extends ChangeNotifier {
   String? errorDetail;
   bool _disposed = false;
 
-  _HttpViewModel() {
+  _HttpViewModel({String? initialUrl}) {
+    final seed = initialUrl?.trim() ?? '';
+    if (seed.isNotEmpty) {
+      urlController.text = seed;
+      urlController.selection = TextSelection.collapsed(offset: seed.length);
+      unawaited(_settings.rememberInputNow('http', seed));
+    }
     history = _settings.recent('http', limit: 5);
   }
 

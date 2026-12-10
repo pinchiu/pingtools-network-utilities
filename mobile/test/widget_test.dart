@@ -20,7 +20,9 @@ Widget _host(Widget child, {Locale locale = const Locale('en')}) {
 }
 
 void main() {
-  testWidgets('frosted page renders the title and a springy action', (tester) async {
+  testWidgets('frosted page renders the title and a springy action', (
+    tester,
+  ) async {
     var tapped = false;
     await tester.pumpWidget(
       _host(
@@ -31,7 +33,10 @@ void main() {
           child: Column(
             children: [
               AppCard(
-                child: Text('1.1.1.1', style: TextStyle(color: CupertinoColors.white)),
+                child: Text(
+                  '1.1.1.1',
+                  style: TextStyle(color: CupertinoColors.white),
+                ),
               ),
               AppButton(label: 'Start', onPressed: () => tapped = true),
             ],
@@ -49,7 +54,9 @@ void main() {
     expect(tapped, isTrue);
   });
 
-  testWidgets('inline localisation switches to Traditional Chinese', (tester) async {
+  testWidgets('inline localisation switches to Traditional Chinese', (
+    tester,
+  ) async {
     await tester.pumpWidget(
       _host(
         CupertinoPageScaffold(

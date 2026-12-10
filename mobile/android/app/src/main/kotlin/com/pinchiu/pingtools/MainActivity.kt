@@ -22,6 +22,9 @@ class MainActivity : FlutterActivity() {
                     "connectionInfo" -> result.success(
                         ConnectionInfoHelper.collect(applicationContext)
                     )
+                    "networkTelemetry" -> result.success(
+                        ConnectionInfoHelper.telemetry(applicationContext)
+                    )
                     "appVersion" -> result.success(
                         ConnectionInfoHelper.appVersion(applicationContext)
                     )

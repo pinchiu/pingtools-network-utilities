@@ -16,7 +16,11 @@ class WhoisEngine {
   static const int _maxReferrals = 2;
   static const String _ianaServer = 'whois.iana.org';
 
-  static Future<WhoisResult> lookup(String query) async {
+  static Future<WhoisResult> lookup(
+    String query, {
+    String? bootstrapServer,
+    int port = 43,
+  }) async {
     final stopwatch = Stopwatch()..start();
     var normalized = query.trim();
     var server = '';
@@ -24,6 +28,8 @@ class WhoisEngine {
     var raw = '';
     var hasLookupData = false;
     final fields = <WhoisField>[];
+    final effectivePort = port < 1 || port > 65535 ? 43 : port;
+    final initialServer = _bootstrapServer(bootstrapServer);
 
     if (normalized.isEmpty) {
       return const WhoisResult(
@@ -45,9 +51,13 @@ class WhoisEngine {
       }
       normalized = target.value;
 
-      attemptedServer = _ianaServer;
+      attemptedServer = initialServer;
       final bootstrapQuery = target.isDomain ? _tldOf(normalized) : normalized;
-      final bootstrap = await _query(attemptedServer, bootstrapQuery);
+      final bootstrap = await _query(
+        attemptedServer,
+        bootstrapQuery,
+        port: effectivePort,
+      );
       server = attemptedServer;
       raw = bootstrap;
       final bootstrapFields = _parseFields(bootstrap);
@@ -66,14 +76,14 @@ class WhoisEngine {
         );
       }
 
-      final visited = <String>{_ianaServer};
+      final visited = <String>{initialServer.toLowerCase()};
       var followUps = 0;
       while (true) {
         if (!visited.add(nextServer.toLowerCase())) {
           break;
         }
         attemptedServer = nextServer;
-        raw = await _query(attemptedServer, normalized);
+        raw = await _query(attemptedServer, normalized, port: effectivePort);
         server = attemptedServer;
         hasLookupData = true;
 
@@ -162,11 +172,20 @@ class WhoisEngine {
     return labels.isEmpty ? domain : labels.last;
   }
 
-  static Future<String> _query(String server, String query) async {
+  static String _bootstrapServer(String? override) {
+    final value = override?.trim() ?? '';
+    return value.isEmpty ? _ianaServer : value;
+  }
+
+  static Future<String> _query(
+    String server,
+    String query, {
+    int port = 43,
+  }) async {
     Socket? socket;
     StreamSubscription<Uint8List>? subscription;
     try {
-      socket = await Socket.connect(server, 43, timeout: _timeout);
+      socket = await Socket.connect(server, port, timeout: _timeout);
       socket.setOption(SocketOption.tcpNoDelay, true);
       socket.write('$query\r\n');
       await socket.flush().timeout(_timeout);
@@ -208,7 +227,16 @@ class WhoisEngine {
         cancelOnError: true,
       );
 
-      await completer.future.timeout(_timeout);
+      try {
+        await completer.future.timeout(_timeout);
+      } on TimeoutException {
+        // Some WHOIS servers keep the socket open after sending the last
+        // line. Keep the bytes we already received instead of discarding
+        // them and reporting a timeout.
+        if (received == 0) {
+          rethrow;
+        }
+      }
       return latin1.decode(builder.takeBytes(), allowInvalid: true);
     } finally {
       await subscription?.cancel();

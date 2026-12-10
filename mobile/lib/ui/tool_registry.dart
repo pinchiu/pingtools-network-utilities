@@ -29,6 +29,20 @@ class ToolInfo {
       context.isZh ? subtitleZh : subtitleEn;
 }
 
+/// Optional initial values used when one screen launches another tool.
+///
+/// Every field is optional so each tool can consume only what it understands
+/// while staying backward-compatible with plain `const` screen constructors.
+class ToolLaunchArgs {
+  final String? host;
+  final String? mac;
+  final String? name;
+  final String? url;
+  final String? cidr;
+
+  const ToolLaunchArgs({this.host, this.mac, this.name, this.url, this.cidr});
+}
+
 const List<ToolInfo> tools = [
   ToolInfo(
     id: 'ping',
